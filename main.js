@@ -49,11 +49,14 @@ function escribir(lineas){
 let gorila, brazos;
 const cargar=f=>new GLTFLoader().load('./PrimalChaos_Gorila_v4.glb',r=>f(r.scene),undefined,()=>aviso('No se pudo cargar el gorila (GLB).'));
 cargar(m=>{
-  // Nombres reales del GLB (con punto). GLTFLoader quita el punto al cargar, así que se traducen igual.
+  // Se conservan los nombres reales de los huesos del GLB.
   const h=n=>m.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(n));
   m.traverse(o=>{if(o.isSkinnedMesh)o.frustumCulled=false;});
-  brazos=['L','R'].map(l=>({a:h('UpperArm.'+l),b:h('LowerArm.'+l),c:h('Hand.'+l),lado:l==='L'?-1:1}));
-  if(brazos.some(x=>!x.a||!x.b||!x.c)) return aviso('Al modelo le faltan huesos de los brazos.');
+  brazos=['L','R'].map(l=>{
+    const s=h('Shoulder.'+l);
+    return {s,sRest:s?.quaternion.clone(),d:[h('Index1.'+l),h('Middle1.'+l)],t:h('Thumb1.'+l),a:h('UpperArm.'+l),b:h('LowerArm.'+l),c:h('Hand.'+l),lado:l==='L'?-1:1};
+  });
+  if(brazos.some(x=>!x.s||!x.a||!x.b||!x.c||!x.t||!x.d[0]||!x.d[1])||!h('Head')) return aviso('Al modelo le faltan huesos necesarios.');
   h('Head').scale.setScalar(0.001);
   gorila=m; scene.add(m); aviso('Modelo cargado. Pulsa ENTER VR.');
 });
@@ -65,14 +68,51 @@ function apuntar(hueso,hijo,dir){
   hueso.updateMatrixWorld(true);
 }
 function ik(br,objetivo,yaw){
-  const S=br.a.getWorldPosition(V()), a=br.b.position.length(), b=br.c.position.length();
-  const dir=objetivo.clone().sub(S), d=THREE.MathUtils.clamp(dir.length(),Math.abs(a-b)+0.01,a+b-0.001);
+  // Recupera la pose base del hombro. No escala el brazo: evita ensanchar el modelo.
+  br.s.quaternion.copy(br.sRest);
+  br.s.updateMatrixWorld(true);
+
+  const largo=br.b.position.length()+br.c.position.length();
+  const hombro=br.s.getWorldPosition(V());
+  const distancia=objetivo.distanceTo(hombro);
+  const seguimiento=THREE.MathUtils.clamp((distancia-largo*0.72)/(largo*0.45),0,0.55);
+  if(seguimiento>0){
+    const inv=br.s.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+    const hacia=objetivo.clone().sub(hombro).normalize().applyQuaternion(inv);
+    const baseBrazo=br.a.position.clone().normalize();
+    const delta=new THREE.Quaternion().setFromUnitVectors(baseBrazo,hacia);
+    const qObjetivo=delta.multiply(br.sRest);
+    // Mezcla limitada para que el hombro acompañe sin girar bruscamente.
+    br.s.quaternion.copy(br.sRest).slerp(qObjetivo,seguimiento);
+    br.s.updateMatrixWorld(true);
+  }
+
+  const S=br.a.getWorldPosition(V());
+  const a=br.b.position.length(), b=br.c.position.length();
+  const dir=objetivo.clone().sub(S);
+  const distanciaObjetivo=dir.length();
+  const d=THREE.MathUtils.clamp(distanciaObjetivo,Math.abs(a-b)+0.01,a+b-0.001);
   dir.normalize();
   const polo=new THREE.Vector3(br.lado,-0.6,0.5).applyAxisAngle(THREE.Object3D.DEFAULT_UP,yaw);
-  polo.addScaledVector(dir,-polo.dot(dir)).normalize();
-  const x=(a*a-b*b+d*d)/(2*d), codo=S.clone().addScaledVector(dir,x).addScaledVector(polo,Math.sqrt(Math.max(a*a-x*x,0)));
+  polo.addScaledVector(dir,-polo.dot(dir));
+  if(polo.lengthSq()<1e-8) polo.set(br.lado,0,0);
+  polo.normalize();
+  const x=(a*a-b*b+d*d)/(2*d);
+  const codo=S.clone().addScaledVector(dir,x).addScaledVector(polo,Math.sqrt(Math.max(a*a-x*x,0)));
   apuntar(br.a,br.b,codo.clone().sub(S));
   apuntar(br.b,br.c,S.clone().addScaledVector(dir,d).sub(codo));
+}
+
+// Orienta la mano con el mando. En gripSpace los dedos apuntan a -Y y el pulgar a -Z.
+const base=(dedos,pulgar)=>new THREE.Quaternion().setFromRotationMatrix(
+  new THREE.Matrix4().makeBasis(dedos,pulgar,new THREE.Vector3().crossVectors(dedos,pulgar)));
+function orientarMano(br,qMando){
+  const dedos=br.d[0].position.clone().add(br.d[1].position).normalize();
+  const pulgar=br.t.position.clone(); pulgar.addScaledVector(dedos,-pulgar.dot(dedos)).normalize();
+  const mundo=base(new THREE.Vector3(0,-1,0).applyQuaternion(qMando),new THREE.Vector3(0,0,-1).applyQuaternion(qMando))
+    .multiply(base(dedos,pulgar).invert());
+  br.c.quaternion.copy(br.c.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(mundo));
+  br.c.updateMatrixWorld(true);
 }
 
 const mandos=[0,1].map(i=>{
@@ -83,8 +123,8 @@ const mandos=[0,1].map(i=>{
   altura.add(grip); return m;
 });
 
-let estado=crearEstado(), calibrar=true, giroListo=true, tAnterior=0, tTablero=0, cuadrosXR=0, cuadros=0, fps=0, tFps=0;
-renderer.xr.addEventListener('sessionstart',()=>{calibrar=true; cuadrosXR=0; estado=crearEstado(); rig.position.set(0,0,0); rig.rotation.y=0; altura.position.y=0;});
+let estado=crearEstado(), calibrar=true, giroListo=true, botonAAnterior=false, tAnterior=0, tTablero=0, cuadrosXR=0, cuadros=0, fps=0, tFps=0;
+renderer.xr.addEventListener('sessionstart',()=>{calibrar=true; botonAAnterior=false; cuadrosXR=0; tAnterior=0; estado=crearEstado(); rig.position.set(0,0,0); rig.rotation.y=0; altura.position.y=0;});
 
 renderer.xr.addEventListener('sessionend',()=>{rig.position.set(0,0,0); rig.rotation.y=0; altura.position.y=0; camera.position.set(0,1,0); camera.quaternion.identity();});
 
@@ -94,13 +134,19 @@ renderer.setAnimationLoop(t=>{
   const dt=Math.min((t-tAnterior)/1000,1/30)||1/72; tAnterior=t;
   cuadros++; if(t-tFps>1000){fps=cuadros; cuadros=0; tFps=t;}
   const porLado=['left','right'].map(l=>mandos.find(m=>m.fuente?.handedness===l));
-  const yawCam=new THREE.Euler().setFromQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()),'YXZ').y;
 
   if(renderer.xr.isPresenting){
-    // Altura de gorila: ojos a 1 m del suelo, de pie o sentado. Botón A para recalibrar.
+    // Altura objetivo de ojos: 0,85 m. El botón A recalibra una sola vez por pulsación.
     const der=porLado[1]?.fuente.gamepad;
-    // La pose real del visor llega después del primer render: esperar unos cuadros antes de medir.
-    if(++cuadrosXR>10&&(calibrar||der?.buttons[4]?.pressed)){altura.position.y+=1-(cabeza().y-rig.position.y); calibrar=false;}
+    const botonA=!!der?.buttons[4]?.pressed;
+    const recalibrar=botonA&&!botonAAnterior;
+    botonAAnterior=botonA;
+    if(++cuadrosXR>10&&(calibrar||recalibrar)){
+      altura.position.y+=0.85-(cabeza().y-rig.position.y);
+      calibrar=false;
+      estado.manos=[{},{}];
+      estado.vel=[0,0,0];
+    }
 
     const x=der?.axes[2]??0;
     if(Math.abs(x)>0.7&&giroListo){
@@ -123,13 +169,18 @@ renderer.setAnimationLoop(t=>{
   if(gorila){
     const yaw=new THREE.Euler().setFromQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()),'YXZ').y;
     gorila.rotation.y=yaw+Math.PI;
-    gorila.position.set(c.x+Math.sin(yaw)*0.1,c.y-0.8,c.z+Math.cos(yaw)*0.1);
+    // Separación conservadora para que el torso no invada la cámara.
+    gorila.position.set(c.x+Math.sin(yaw)*0.18,c.y-0.86,c.z+Math.cos(yaw)*0.18);
     gorila.updateMatrixWorld(true);
     gorila.visible=renderer.xr.isPresenting;
     porLado.forEach((m,i)=>{
       if(!m) return;
       const ancla=estado.manos[i].ancla;
-      ik(brazos[i],ancla?new THREE.Vector3().fromArray(ancla):m.grip.getWorldPosition(V()),yaw);
+      const q=m.grip.getWorldQuaternion(new THREE.Quaternion());
+      const palma=ancla?new THREE.Vector3().fromArray(ancla):m.grip.getWorldPosition(V());
+      // La muñeca queda 6 cm detrás de la palma.
+      ik(brazos[i],palma.addScaledVector(new THREE.Vector3(0,-1,0).applyQuaternion(q),-0.06),yaw);
+      orientarMano(brazos[i],q);
     });
   }
 

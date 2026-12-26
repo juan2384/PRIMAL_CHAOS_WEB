@@ -79,7 +79,7 @@ function ik(br,objetivo,yaw){
   if(seguimiento>0){
     const inv=br.s.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
     const hacia=objetivo.clone().sub(hombro).normalize().applyQuaternion(inv);
-    const baseBrazo=br.a.position.clone().normalize();
+    const baseBrazo=br.a.position.clone().applyQuaternion(br.sRest).normalize();
     const delta=new THREE.Quaternion().setFromUnitVectors(baseBrazo,hacia);
     const qObjetivo=delta.multiply(br.sRest);
     // Mezcla limitada para que el hombro acompañe sin girar bruscamente.
